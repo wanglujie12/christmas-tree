@@ -3201,6 +3201,47 @@ SOFTWARE.
     }
   }
 
+  /* 尝试从静态清单 photos/manifest.json 自动读取预置照片（适配 GitHub Pages 等静态部署） */
+  async function tryLoadStaticGallery() {
+    try {
+      const res = await fetch('photos/manifest.json', { cache: 'no-store' });
+      if (!res.ok) return false;
+      const list = await res.json();
+      if (!Array.isArray(list) || !list.length) return false;
+      const items = list.slice(0, 120);
+      const loaded = await Promise.all(items.map(item => new Promise(resolve => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => resolve({ item, img });
+        img.onerror = () => resolve(null);
+        img.src = item.url;
+      })));
+      photos.length = 0;
+      for (let i = 0; i < loaded.length; i++) {
+        const entry = loaded[i];
+        if (!entry) continue;
+        const baked = bakeImageToCanvas(entry.img, 960);
+        photos.push({
+          id: 'preset_' + i,
+          name: (entry.item.name || '照片').replace(/\.[^.]+$/, ''),
+          canvas: baked.canvas,
+          dataUrl: entry.item.url,
+          aspect: baked.aspect,
+          x: 0, y: 1, z: 0, sx: 0, sy: 1, sz: 0,
+          px: 0, py: 0, ps: 1, pd: 1, near: 1,
+          ph: Math.random() * TAU,
+          aimBoost: 0,
+          box: { x: 0, y: 0, w: 0, h: 0 }
+        });
+      }
+      if (!photos.length) return false;
+      ensureMinReservedFrames();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   /* ------------------------- 绘制 3D 相框 & 瞄准反馈 ------------------------- */
   function roundRectPath(x, y, w, h, r) {
     ctx.beginPath();
@@ -4476,6 +4517,7 @@ SOFTWARE.
     for (const item of await dbGetAllPhotos()) {
       await addPhotoFromSource(item.data, item.name, item.id, false);
     }
+    if (!photos.length && await tryLoadStaticGallery()) return;
     ensureMinReservedFrames();
   }
 
