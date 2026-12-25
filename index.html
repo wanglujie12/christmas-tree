@@ -3123,20 +3123,13 @@ SOFTWARE.
     };
   }
 
-  /* 始终保留 6 张默认插画卡片，并与用户照片按比例穿插展示 */
+  /* 保证至少保留 6 个相框：用户照片不足 6 张时用默认相框补足；超过 6 张则全部显示用户照片 */
   function ensureMinReservedFrames() {
     const userPhotos = photos.filter(p => !p.isDefault);
-    const defaultCards = Array.from({ length: MIN_RESERVED_FRAMES }, (_, i) => buildDefaultCard(i));
     photos.length = 0;
-    if (!userPhotos.length) {
-      photos.push(...defaultCards);
-    } else {
-      const step = Math.max(1, Math.floor(userPhotos.length / defaultCards.length));
-      let u = 0, d = 0;
-      while (u < userPhotos.length || d < defaultCards.length) {
-        for (let k = 0; k < step && u < userPhotos.length; k++) photos.push(userPhotos[u++]);
-        if (d < defaultCards.length) photos.push(defaultCards[d++]);
-      }
+    for (const up of userPhotos) photos.push(up);
+    for (let i = userPhotos.length; i < MIN_RESERVED_FRAMES; i++) {
+      photos.push(buildDefaultCard(i));
     }
     layoutPhotos();
   }
@@ -3179,7 +3172,11 @@ SOFTWARE.
     }
 
     ensureMinReservedFrames();
-    showToast('已导入 ' + loaded + ' 张照片（含 6 张默认插画，共 ' + photos.length + ' 个相框）');
+    const userCount = photos.filter(p => !p.isDefault).length;
+    const extraTip = userCount < MIN_RESERVED_FRAMES
+      ? ('（其余 ' + (MIN_RESERVED_FRAMES - userCount) + ' 个以默认相框补足）')
+      : ('（已自动扩展为 ' + photos.length + ' 个相框）');
+    showToast('已导入 ' + loaded + ' 张照片' + extraTip);
     renderGalleryModal();
     updateStatusUI();
   }
@@ -3197,7 +3194,7 @@ SOFTWARE.
       }
       const userCount = photos.length;
       ensureMinReservedFrames();
-      showToast('已读取 photos 文件夹 ' + userCount + ' 张（含 6 张默认插画，共 ' + photos.length + ' 个相框）');
+      showToast('已读取 photos 文件夹 ' + userCount + ' 张' + (userCount < MIN_RESERVED_FRAMES ? '（不足 6 张由默认相框补齐）' : '（共 ' + photos.length + ' 个相框）'));
       return true;
     } catch (e) {
       return false;
