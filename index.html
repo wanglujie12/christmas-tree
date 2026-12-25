@@ -221,21 +221,25 @@ SOFTWARE.
     transition:opacity .35s ease, transform .35s ease;
   }
   #cam-box.hidden{opacity:0;pointer-events:none;transform:translateY(14px) scale(.96);}
-  #cam-canvas{width:100%;height:100%;display:block;object-fit:cover;}
+  #cam-video{
+    position:absolute;inset:0;width:100%;height:100%;
+    object-fit:cover;transform:scaleX(-1);opacity:.01;pointer-events:none;
+  }
+  #cam-canvas{position:relative;z-index:1;width:100%;height:100%;display:block;object-fit:cover;}
   #cam-dot{
-    position:absolute;top:7px;right:7px;width:7px;height:7px;border-radius:50%;
+    position:absolute;top:7px;right:7px;width:7px;height:7px;border-radius:50%;z-index:2;
     background:#ff4d6d;box-shadow:0 0 8px #ff4d6d;transition:.2s;
   }
   #cam-dot.live{background:#4ade80;box-shadow:0 0 8px #4ade80;}
   #cam-dot.wait{background:#facc15;box-shadow:0 0 8px #facc15;}
   #cam-label{
-    position:absolute;left:0;right:0;bottom:0;
+    position:absolute;left:0;right:0;bottom:0;z-index:2;
     padding:4px 6px;font-size:10px;text-align:center;
     color:#ffe6f2;background:linear-gradient(transparent,rgba(4,4,12,.88));
     pointer-events:none;
   }
   #cam-retry{
-    position:absolute;top:6px;left:6px;display:none;
+    position:absolute;top:6px;left:6px;display:none;z-index:2;
     padding:2px 8px;border:none;border-radius:999px;
     background:#f7c3d7;color:#2b1020;font-size:10px;font-weight:600;cursor:pointer;
   }
@@ -606,12 +610,12 @@ SOFTWARE.
 
 <!-- 摄像头手势预览窗 -->
 <div id="cam-box" class="hidden">
+  <video id="cam-video" autoplay playsinline webkit-playsinline muted></video>
   <canvas id="cam-canvas" width="320" height="240"></canvas>
   <div id="cam-dot"></div>
   <div id="cam-label">手势未开启</div>
   <button id="cam-retry" type="button">重试</button>
 </div>
-<video id="cam-video" autoplay playsinline muted style="display:none"></video>
 
 <!-- 照片管理弹窗 -->
 <div id="gallery-modal" class="hidden">
@@ -4155,10 +4159,11 @@ SOFTWARE.
 
   function drawCamOverlay(landmarks) {
     const cw = camCanvas.width, ch = camCanvas.height;
+    camCtx.clearRect(0, 0, cw, ch);
     camCtx.save();
     camCtx.translate(cw, 0);
     camCtx.scale(-1, 1);
-    if (camVideo.readyState >= 2) camCtx.drawImage(camVideo, 0, 0, cw, ch);
+    if (camVideo.readyState >= 2 && camVideo.videoWidth > 0) camCtx.drawImage(camVideo, 0, 0, cw, ch);
 
     if (landmarks && landmarks.length) {
       const lm = landmarks[0];
@@ -4194,7 +4199,7 @@ SOFTWARE.
   function camLoop() {
     if (!camRunning) return;
     const now = performance.now();
-    if (camVideo.readyState >= 2) {
+    if (camVideo.readyState >= 2 && camVideo.videoWidth > 0) {
       if (handLandmarker && camVideo.currentTime !== lastVideoTime && now - lastDetectTs >= 36) {
         lastDetectTs = now;
         lastVideoTime = camVideo.currentTime;
@@ -4214,9 +4219,63 @@ SOFTWARE.
     requestAnimationFrame(camLoop);
   }
 
+  async function openCameraStream() {
+    const candidates = [
+      { video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false }
+    ];
+    let lastErr = null;
+    for (const c of candidates) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(c);
+      } catch (err) {
+        lastErr = err;
+        if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.name === 'SecurityError')) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr || new Error('Camera unavailable');
+  }
+
+  async function loadHandLandmarker() {
+    const sources = [];
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      sources.push({
+        moduleUrl: new URL('mediapipe/vision_bundle.mjs', location.href).href,
+        wasmUrl: new URL('mediapipe/wasm', location.href).href,
+        modelUrl: new URL('mediapipe/hand_landmarker.task', location.href).href
+      });
+    }
+    sources.push({
+      moduleUrl: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/+esm',
+      wasmUrl: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm',
+      modelUrl: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'
+    });
+    let lastErr = null;
+    for (const src of sources) {
+      try {
+        const mp = await import(src.moduleUrl);
+        const vision = await mp.FilesetResolver.forVisionTasks(src.wasmUrl);
+        const opts = del => ({
+          baseOptions: { modelAssetPath: src.modelUrl, delegate: del },
+          runningMode: 'VIDEO',
+          numHands: 1
+        });
+        try { return await mp.HandLandmarker.createFromOptions(vision, opts('GPU')); }
+        catch (_) { return await mp.HandLandmarker.createFromOptions(vision, opts('CPU')); }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('Model load failed');
+  }
+
   async function startHandTracking() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCamUI('error', '当前环境不支持摄像头');
+      camBox.classList.remove('hidden');
+      setCamUI('error', '当前浏览器不支持摄像头');
       return;
     }
     STATE.hand.enabled = true;
@@ -4225,35 +4284,48 @@ SOFTWARE.
     setCamUI('wait', '正在连接摄像头…');
     updateStatusUI();
 
+    let stage = 'camera';
     try {
-      camStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false
-      });
+      const stream = await openCameraStream();
+      if (!STATE.hand.enabled) {
+        stream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+        return;
+      }
+      camStream = stream;
+      camVideo.muted = true;
+      camVideo.playsInline = true;
+      camVideo.setAttribute('playsinline', '');
+      camVideo.setAttribute('webkit-playsinline', '');
+      camVideo.onloadedmetadata = () => { camVideo.play().catch(() => {}); };
       camVideo.srcObject = camStream;
-      await camVideo.play().catch(() => {});
+      await Promise.race([
+        camVideo.play().catch(() => {}),
+        new Promise(r => setTimeout(r, 1500))
+      ]);
       camRunning = true;
       camLoop();
 
       if (!handLandmarker) {
+        stage = 'model';
         setCamUI('wait', '正在加载手势模型…');
-        const mp = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/+esm');
-        const vision = await mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm');
-        const opts = del => ({
-          baseOptions: {
-            modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-            delegate: del
-          },
-          runningMode: 'VIDEO',
-          numHands: 1
-        });
-        try { handLandmarker = await mp.HandLandmarker.createFromOptions(vision, opts('GPU')); }
-        catch (_) { handLandmarker = await mp.HandLandmarker.createFromOptions(vision, opts('CPU')); }
+        handLandmarker = await loadHandLandmarker();
+        if (!STATE.hand.enabled) return;
       }
       setCamUI('live', '手势已就绪 · 伸手控制');
     } catch (e) {
-      console.warn('Hand tracking init failed:', e);
-      setCamUI('error', '摄像头/模型失败，点重试');
+      console.warn('Hand tracking init failed:', stage, e);
+      const name = e && e.name || '';
+      if (stage === 'model') {
+        setCamUI('error', '手势模型加载失败，点重试');
+      } else if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setCamUI('error', '请允许浏览器使用摄像头');
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        setCamUI('error', '未检测到可用摄像头');
+      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+        setCamUI('error', '摄像头被其他应用占用');
+      } else {
+        setCamUI('error', '摄像头连接失败，点重试');
+      }
     }
   }
 
@@ -4266,6 +4338,8 @@ SOFTWARE.
       camStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
       camStream = null;
     }
+    camVideo.srcObject = null;
+    camCtx.clearRect(0, 0, camCanvas.width, camCanvas.height);
     btnCam.setAttribute('aria-pressed', 'false');
     camBox.classList.add('hidden');
     updateStatusUI();
